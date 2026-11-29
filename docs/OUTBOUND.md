@@ -125,7 +125,8 @@ unprotected secrets, integrity-protected CFB (S2K usage 254) with known rPGP
 ciphers and simple/salted/iterated S2K, and AES EAX/OCB/GCM AEAD (usage 253)
 with iterated S2K or Argon2id. For v6, only AES and non-weak hashes are accepted,
 and simple S2K is refused. Unknown/private S2K types, legacy CFB parameters and
-invalid IV/nonce sizes are refused with `policy_violation`. Classic iteration
+invalid IV/nonce sizes are refused. Parsed out-of-policy parameters return
+`policy_violation`; malformed encodings may fail parsing first. Classic iteration
 counts are bounded by their one-byte encoding (at most 65,011,712 bytes per
 hash round). Input Argon2id is limited to 1–3 passes, 1–4 lanes, 8 KiB–64 MiB
 and at least 8 KiB per lane. Out-of-budget input returns `policy_violation`
