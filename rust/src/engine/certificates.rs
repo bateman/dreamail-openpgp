@@ -43,8 +43,14 @@ fn signatures(target: &mut Vec<Signature>, update: Vec<Signature>) -> Result<(),
     *target = unique.into_values().collect();
     Ok(())
 }
-fn authenticate(cert: &SignedPublicKey) -> Result<(), EngineError> {
-    let primary = &cert.primary_key;
+/// Keeps only the primary key's own signatures, identified by verification.
+/// A signature that verifies but uses a rejected hash, or that names the
+/// primary key as issuer without verifying, fails the whole operation; any
+/// other signature (a third-party certification) is dropped, together with
+/// user IDs and attributes left without one. Revocations and subkey bindings
+/// must all verify, as before. The result is bounded.
+fn authenticate(cert: &mut SignedPublicKey) -> Result<(), EngineError> {
+    let primary = cert.primary_key.clone();
     let accept = |sig: &Signature, verifies: bool| {
         if self_hash_ok(sig) && verifies {
             Ok(())
@@ -52,50 +58,57 @@ fn authenticate(cert: &SignedPublicKey) -> Result<(), EngineError> {
             Err(EngineError::PolicyViolation)
         }
     };
+    let keep = |sigs: &mut Vec<Signature>,
+                verify: &dyn Fn(&Signature) -> bool|
+     -> Result<(), EngineError> {
+        let mut owned = Vec::with_capacity(sigs.len());
+        for sig in sigs.drain(..) {
+            let verified = verify(&sig);
+            if verified || issued_by(&sig, &primary) {
+                accept(&sig, verified)?;
+                owned.push(sig);
+            }
+        }
+        *sigs = owned;
+        Ok(())
+    };
     for sig in &cert.details.revocation_signatures {
-        accept(sig, sig.verify_key(primary).is_ok())?;
+        accept(sig, sig.verify_key(&primary).is_ok())?;
     }
-    for sig in &cert.details.direct_signatures {
-        let verified = sig.verify_key(primary).is_ok();
-        if verified || issued_by(sig, primary) {
-            accept(sig, verified)?;
-        }
+    keep(&mut cert.details.direct_signatures, &|sig| {
+        sig.verify_key(&primary).is_ok()
+    })?;
+    for user in &mut cert.details.users {
+        let id = user.id.clone();
+        keep(&mut user.signatures, &|sig| {
+            sig.verify_certification(&primary, Tag::UserId, &id).is_ok()
+        })?;
     }
-    for user in &cert.details.users {
-        for sig in &user.signatures {
-            let verified = sig
-                .verify_certification(primary, Tag::UserId, &user.id)
-                .is_ok();
-            if verified || issued_by(sig, primary) {
-                accept(sig, verified)?;
-            }
-        }
+    for attr in &mut cert.details.user_attributes {
+        let value = attr.attr.clone();
+        keep(&mut attr.signatures, &|sig| {
+            sig.verify_certification(&primary, Tag::UserAttribute, &value)
+                .is_ok()
+        })?;
     }
-    for attr in &cert.details.user_attributes {
-        for sig in &attr.signatures {
-            let verified = sig
-                .verify_certification(primary, Tag::UserAttribute, &attr.attr)
-                .is_ok();
-            if verified || issued_by(sig, primary) {
-                accept(sig, verified)?;
-            }
-        }
-    }
+    cert.details.users.retain(|u| !u.signatures.is_empty());
+    cert.details.user_attributes.retain(|a| !a.signatures.is_empty());
     for sub in &cert.public_subkeys {
         for sig in &sub.signatures {
-            accept(sig, sig.verify_subkey_binding(primary, &sub.key).is_ok())?;
+            accept(sig, sig.verify_subkey_binding(&primary, &sub.key).is_ok())?;
             if sig.typ() == Some(SignatureType::SubkeyBinding) && sig.key_flags().sign() {
                 let back = sig
                     .embedded_signature()
                     .ok_or(EngineError::PolicyViolation)?;
                 accept(
                     back,
-                    back.verify_primary_key_binding(&sub.key, primary).is_ok(),
+                    back.verify_primary_key_binding(&sub.key, &primary).is_ok(),
                 )?;
             }
         }
     }
-    Ok(())
+    cert.public_subkeys.retain(|s| !s.signatures.is_empty());
+    bounded(cert)
 }
 fn parse(data: &[u8]) -> Result<SignedPublicKey, EngineError> {
     if data.len() > outbound::MAX_KEY_INPUT {
@@ -105,26 +118,27 @@ fn parse(data: &[u8]) -> Result<SignedPublicKey, EngineError> {
     if public.len() != 1 || !secret.is_empty() {
         return Err(EngineError::InvalidOptions);
     }
-    let cert = public.pop().ok_or(EngineError::Malformed)?;
-    bounded(&cert)?;
-    Ok(cert)
+    // Bounded after authentication: third-party certifications do not count.
+    public.pop().ok_or(EngineError::Malformed)
 }
 /// Merge exactly two public certificates for the same primary packet. No secret
 /// material is accepted or produced. Expired/revoked certificates can be refreshed;
 /// revocations and older bindings are retained even when replaying a stale copy.
-/// Third-party certifications are retained as opaque metadata, never trusted.
+/// Only the primary key's own signatures are kept: third-party certifications
+/// are dropped from both inputs, as are components left without an owner
+/// signature, before the union and before the size bound is checked.
 pub fn merge_certificates(
     stored: &[u8],
     update: &[u8],
     now: SystemTime,
 ) -> Result<Import, EngineError> {
     let mut merged = parse(stored)?;
-    let update = parse(update)?;
+    let mut update = parse(update)?;
     if encoded(&merged.primary_key)? != encoded(&update.primary_key)? {
         return Err(EngineError::InvalidOptions);
     }
-    authenticate(&merged)?;
-    authenticate(&update)?;
+    authenticate(&mut merged)?;
+    authenticate(&mut update)?;
     signatures(
         &mut merged.details.revocation_signatures,
         update.details.revocation_signatures,

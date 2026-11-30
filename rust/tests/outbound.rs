@@ -1912,6 +1912,106 @@ fn certificate_merge_preserves_attributes_and_bounds_union_output() {
     ));
 }
 
+// Third-party certifications are dropped before the union and the bound.
+fn foreign_certifications(cert: &SignedPublicKey, count: usize) -> Vec<pgp::packet::Signature> {
+    let alice = unprotected(alice());
+    (0..count)
+        .flat_map(|_| {
+            cert.details.users[0]
+                .id
+                .clone()
+                .sign_third_party(
+                    rand::thread_rng(),
+                    &alice.primary_key,
+                    &Password::empty(),
+                    &cert.primary_key,
+                    SignatureType::CertGeneric,
+                )
+                .unwrap()
+                .signatures
+        })
+        .collect()
+}
+fn owner_signatures(cert: &SignedPublicKey) -> usize {
+    cert.details.revocation_signatures.len()
+        + cert.details.direct_signatures.len()
+        + cert.details.users.iter().map(|u| u.signatures.len()).sum::<usize>()
+        + cert.public_subkeys.iter().map(|s| s.signatures.len()).sum::<usize>()
+}
+#[test]
+fn certificate_merge_saturated_with_foreign_certifications_accepts_genuine_revocation() {
+    use engine::certificates::MAX_MERGE_SIGNATURES;
+    let mut stored = public(&bob().public_key);
+    assert_eq!(owner_signatures(&stored), 4);
+    let foreign = foreign_certifications(&stored, MAX_MERGE_SIGNATURES - 4);
+    stored.details.users[0].signatures.extend(foreign.clone());
+    assert_eq!(owner_signatures(&stored), MAX_MERGE_SIGNATURES);
+    // A keyserver-style update carries the same foreign signatures too.
+    let mut update = public(&bob().revocation);
+    assert_eq!(update.details.revocation_signatures.len(), 1);
+    update.details.users = stored.details.users.clone();
+    for update in [public(&bob().revocation), update] {
+        let merged = refresh(&stored, &update, now());
+        assert_eq!(merged.keys[0].validity, Validity::Revoked);
+        let cert = public(&merged.armored);
+        assert_eq!(cert.details.revocation_signatures.len(), 1);
+        assert_eq!(owner_signatures(&cert), 5);
+        assert!(cert.details.users[0]
+            .signatures
+            .iter()
+            .all(|s| !foreign.contains(s)));
+    }
+}
+#[test]
+fn certificate_merge_drops_foreign_signatures_and_foreign_only_components() {
+    let clean = public(&bob().public_key);
+    let mut stored = clean.clone();
+    let foreign = foreign_certifications(&stored, 2);
+    stored.details.users[0].signatures.extend(foreign);
+    // A user ID certified only by a third party is not the owner's.
+    let mut stranger = public(&alice().public_key).details.users.remove(0);
+    stranger.signatures = stranger
+        .id
+        .sign_third_party(
+            rand::thread_rng(),
+            &unprotected(alice()).primary_key,
+            &Password::empty(),
+            &stored.primary_key,
+            SignatureType::CertGeneric,
+        )
+        .unwrap()
+        .signatures;
+    stored.details.users.push(stranger.clone());
+    let mut update = clean.clone();
+    update.details.users.push(stranger);
+    let expected = refresh(&clean, &clean, now()).armored;
+    for (a, b) in [(&stored, &clean), (&clean, &stored), (&stored, &update)] {
+        let merged = refresh(a, b, now());
+        assert_eq!(merged.keys[0].user_ids, vec!["Bob <bob@example.org>".to_string()]);
+        assert_eq!(merged.armored, expected);
+    }
+}
+#[test]
+fn certificate_merge_bound_still_rejects_oversized_owner_history() {
+    use engine::certificates::{merge_certificates as merge, MAX_MERGE_SIGNATURES};
+    let key = unprotected(bob());
+    let old = public(&bob().public_key);
+    let mut many = old.clone();
+    // 4 owner signatures plus these exceed the bound in a single input.
+    for index in 0..(MAX_MERGE_SIGNATURES - 3) as u32 {
+        let config = changed_config(&old.details.direct_signatures[0], 1_800_000_001 + index, None);
+        many.details
+            .direct_signatures
+            .push(config.sign_key(&key.primary_key, &Password::empty(), &old.primary_key).unwrap());
+    }
+    assert!(matches!(
+        merge(&armor(&old), &armor(&many), now()),
+        Err(EngineError::TooLarge)
+    ));
+    many.details.direct_signatures.pop();
+    assert!(merge(&armor(&old), &armor(&many), now()).is_ok());
+}
+
 #[test]
 fn v6_direct_signature_stripping_cannot_remove_primary_expiry() {
     use engine::certificates::merge_certificates as merge;
@@ -1987,3 +2087,4 @@ fn v6_direct_signature_stripping_cannot_remove_primary_expiry() {
         );
     }
 }
+

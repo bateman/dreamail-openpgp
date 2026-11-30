@@ -47,8 +47,9 @@ rPGP leaves to the application.
 **Certificates**
 - Only self-signatures count. Each must verify with an accepted hash, and at
   least one user ID must be bound; otherwise the key is `broken`.
-- Third-party certifications are ignored. rPGP's own `verify_bindings` would
-  reject a key that carries one.
+- Third-party certifications are ignored in validation (rPGP's own
+  `verify_bindings` would reject a key that carries one) and dropped by
+  certificate merging.
 - A user ID revoked by its owner is not listed.
 - Every key revocation is tried against the primary key, whatever issuer it
   names.

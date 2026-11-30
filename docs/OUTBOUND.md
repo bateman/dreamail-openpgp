@@ -107,9 +107,13 @@ serialized packet body and sorted deterministically. Existing components and
 primary, user ID and subkey revocations survive stale reimports; revocations
 are never undone by newer bindings. Owner signatures must verify with the
 existing accepted-hash policy; signing subkeys also need a valid embedded
-back-signature. Third-party certifications are retained as opaque metadata,
-without introducing trust or designated-revoker support. A forged owner
-signature rejects the entire operation instead of modifying a stored copy.
+back-signature. Only signatures that verify as made by the primary key are
+kept: third-party certifications are dropped from both inputs, together with
+user IDs and attributes left without an owner signature, before the union and
+before the size limit is applied, so they can neither be stored nor exhaust
+the limit. No trust or designated-revoker support is introduced. A forged
+owner signature (one naming the primary key as issuer that does not verify)
+rejects the entire operation instead of modifying a stored copy.
 
 Following [RFC 9580 §5.2.3.10](https://www.rfc-editor.org/rfc/rfc9580.html#name-self-signatures),
 newer owner signatures update expiry, including removing it. Primary expiry
@@ -121,10 +125,10 @@ expiry conflicts use the earliest finite expiry. Subkeys use their newest bindin
 Future-dated renewals are retained but are not yet effective. Expired/revoked
 certificates can be refreshed; their current status is returned in `keys`.
 
-Each input and the output is limited to 1 MiB, 128 components (user IDs,
-attributes and subkeys) and 256 signatures, checked before cryptographic
-verification on each input and again on the union. These limits also bound
-retained opaque metadata. Capabilities advertise `merge_certificates`.
+Each input and the output is limited to 1 MiB, checked before cryptographic
+verification. Each input, once third-party certifications are dropped, and the
+union are limited to 128 components (user IDs, attributes and subkeys) and 256
+owner signatures. Capabilities advertise `merge_certificates`.
 Only public certificates are merged: applying the resulting certificate to
 secret-key storage and the app's transactional save remains a client task.
 
