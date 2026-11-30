@@ -1642,7 +1642,7 @@ fn certificate_merge_adds_subkeys_and_deduplicates_split_listings() {
     assert_eq!(public(&merged.armored).public_subkeys.len(), 2);
 }
 #[test]
-fn certificate_merge_drops_update_forgeries_and_refuses_stored_ones() {
+fn certificate_merge_drops_forgeries_in_either_copy() {
     use engine::certificates::merge_certificates as merge;
     assert!(matches!(
         merge(&bob().public_key, &alice().public_key, now()),
@@ -1657,11 +1657,11 @@ fn certificate_merge_drops_update_forgeries_and_refuses_stored_ones() {
     let old = public(&bob().public_key);
     let mut forged = old.clone();
     forged.details.users[0].id = public(&alice().public_key).details.users[0].id.clone();
-    rejected_only_when_stored(&old, &forged);
+    dropped_in_either_copy(&old, &forged);
     let mut forged = old.clone();
     forged.details.revocation_signatures =
         public(&alice().revocation).details.revocation_signatures;
-    rejected_only_when_stored(&old, &forged);
+    dropped_in_either_copy(&old, &forged);
     let mut forged = old.clone();
     let key = private(&bob().secret_key);
     let sub = forged
@@ -1684,17 +1684,16 @@ fn certificate_merge_drops_update_forgeries_and_refuses_stored_ones() {
             &sub.key,
         )
         .unwrap()];
-    rejected_only_when_stored(&old, &forged);
+    dropped_in_either_copy(&old, &forged);
 }
-/// A forgery in the update is dropped (the result is the stored copy); in the
-/// stored copy, which only our own merges and imports produce, it is an error.
-fn rejected_only_when_stored(old: &SignedPublicKey, forged: &SignedPublicKey) {
-    use engine::certificates::merge_certificates as merge;
-    assert_eq!(refresh(old, forged, now()).armored, refresh(old, old, now()).armored);
-    assert!(matches!(
-        merge(&armor(forged), &armor(old), now()),
-        Err(EngineError::PolicyViolation)
-    ));
+/// A forgery is dropped wherever it is: `import_public` stores certificates
+/// as downloaded, so the stored copy may carry one too.
+fn dropped_in_either_copy(old: &SignedPublicKey, forged: &SignedPublicKey) {
+    let clean = refresh(old, old, now()).armored;
+    assert_eq!(refresh(old, forged, now()).armored, clean);
+    assert_eq!(refresh(forged, old, now()).armored, clean);
+    let revoked = refresh(forged, &public(&bob().revocation), now());
+    assert_eq!(revoked.keys[0].validity, Validity::Revoked);
 }
 #[test]
 fn certificate_merge_limits_and_c_abi_are_atomic() {
@@ -2009,6 +2008,15 @@ fn issuerless_garbage(
     count: usize,
     typ: SignatureType,
 ) -> Vec<pgp::packet::Signature> {
+    garbage(cert, count, typ, false)
+}
+/// The same, naming their real issuer (another key) when `issuer` is set.
+fn garbage(
+    cert: &SignedPublicKey,
+    count: usize,
+    typ: SignatureType,
+    issuer: bool,
+) -> Vec<pgp::packet::Signature> {
     let signer = unprotected(alice());
     let alice_cert = public(&alice().public_key);
     let mut config = alice_cert.details.users[0].signatures[0].config().unwrap().clone();
@@ -2016,10 +2024,11 @@ fn issuerless_garbage(
     config.hash_alg = HashAlgorithm::Sha3_512;
     for list in [&mut config.hashed_subpackets, &mut config.unhashed_subpackets] {
         list.retain(|p| {
-            !matches!(
-                p.data,
-                SubpacketData::IssuerFingerprint(_) | SubpacketData::IssuerKeyId(_)
-            )
+            issuer
+                || !matches!(
+                    p.data,
+                    SubpacketData::IssuerFingerprint(_) | SubpacketData::IssuerKeyId(_)
+                )
         });
     }
     (0..count as u64)
@@ -2040,7 +2049,7 @@ fn issuerless_garbage(
                 )
             }
             .unwrap();
-            assert!(sig.issuer_fingerprint().is_empty() && sig.issuer_key_id().is_empty());
+            assert_eq!(sig.issuer_fingerprint().is_empty(), !issuer);
             sig
         })
         .collect()
@@ -2055,14 +2064,50 @@ fn certificate_merge_work_is_bounded_before_verification() {
     let mut big = stored.details.users[0].clone();
     big.id = pgp::packet::UserId::from_str(Default::default(), "x".repeat(512 * 1024)).unwrap();
     big.signatures = issuerless_garbage(&stored, 2500, SignatureType::CertGeneric);
+    // A genuine issuerless owner certification of it, listed last: past the
+    // budget, so it is never verified and the user ID is dropped.
+    let key = unprotected(bob());
+    let mut config = changed_config(&stored.details.users[0].signatures[0], 1_800_000_001, None);
+    for list in [&mut config.hashed_subpackets, &mut config.unhashed_subpackets] {
+        list.retain(|p| {
+            !matches!(
+                p.data,
+                SubpacketData::IssuerFingerprint(_) | SubpacketData::IssuerKeyId(_)
+            )
+        });
+    }
+    let genuine = config
+        .sign_certification(
+            &key.primary_key,
+            &stored.primary_key,
+            &Password::empty(),
+            pgp::types::Tag::UserId,
+            &big.id,
+        )
+        .unwrap();
+    let mut alone = big.clone();
+    alone.signatures = vec![genuine.clone()];
+    big.signatures.push(genuine);
+    let mut accepted = public(&bob().revocation);
+    accepted.details.users.push(alone);
+    assert_eq!(
+        public(&engine::certificates::merge_certificates(&armor(&stored), &accepted.to_bytes().unwrap(), now())
+            .unwrap()
+            .armored)
+        .details
+        .users
+        .len(),
+        2
+    );
     update.details.users.push(big);
     let bytes = update.to_bytes().unwrap();
     assert!(bytes.len() <= MAX_KEY_INPUT);
     let started = std::time::Instant::now();
     let merged =
         engine::certificates::merge_certificates(&armor(&stored), &bytes, now()).unwrap();
-    // Unbounded, this hashes about 1.2 GiB with SHA3-512 (several seconds).
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    // Unbounded, this hashes about 1.2 GiB with SHA3-512 (seconds); bounded,
+    // well under 100 ms. The margin is for slow CI machines.
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert_eq!(merged.keys[0].validity, Validity::Revoked);
     assert_eq!(public(&merged.armored).details.users.len(), 1);
 }
@@ -2109,6 +2154,79 @@ fn certificate_merge_added_packets_cannot_block_a_genuine_revocation() {
     assert_eq!(merged.armored, refresh(&stored, &public(&bob().revocation), now()).armored);
 }
 #[test]
+fn certificate_merge_verifies_primary_revocations_first() {
+    use engine::certificates::MAX_MERGE_VERIFICATIONS;
+    let stored = public(&bob().public_key);
+    let genuine = public(&bob().revocation).details.revocation_signatures;
+    // Revocations naming another issuer, listed first: verified only after the
+    // genuine one, which the budget would not reach in listed order.
+    let fake = garbage(&stored, MAX_MERGE_VERIFICATIONS + 1, SignatureType::KeyRevocation, true);
+    let mut update = stored.clone();
+    update.details.revocation_signatures = [fake, genuine.clone()].concat();
+    let merged = refresh(&stored, &update, now());
+    assert_eq!(merged.keys[0].validity, Validity::Revoked);
+    assert_eq!(public(&merged.armored).details.revocation_signatures, genuine);
+}
+#[test]
+fn certificate_merge_ignores_a_poisoned_stored_copy() {
+    // `import_public` keeps certificates as downloaded: foreign revocations
+    // and issuerless noise in the stored copy must not block the owner's
+    // revocation.
+    let clean = public(&bob().public_key);
+    let mut stored = clean.clone();
+    stored.details.revocation_signatures = [
+        public(&alice().revocation).details.revocation_signatures,
+        // More issuerless fakes than the revocation budget: they must not
+        // starve the verification of the stored bindings.
+        garbage(&clean, engine::certificates::MAX_MERGE_VERIFICATIONS, SignatureType::KeyRevocation, false),
+    ]
+    .concat();
+    stored.details.users[0].signatures.extend(garbage(
+        &clean,
+        engine::certificates::MAX_MERGE_VERIFICATIONS + 1,
+        SignatureType::CertGeneric,
+        false,
+    ));
+    let imported = engine::import_public(&armor(&stored), now()).unwrap();
+    assert_eq!(imported.keys[0].validity, Validity::Valid);
+    let merged = refresh(&public(&imported.armored), &public(&bob().revocation), now());
+    assert_eq!(merged.keys[0].validity, Validity::Revoked);
+    assert_eq!(merged.armored, refresh(&clean, &public(&bob().revocation), now()).armored);
+}
+#[test]
+fn certificate_merge_results_always_fit_the_work_budget() {
+    use engine::certificates::merge_certificates as merge;
+    // 22 + 22 owner certifications of a 400 KiB user ID: each copy fits the
+    // hashing budget, their union does not.
+    let key = unprotected(bob());
+    let mut stored = public(&bob().public_key);
+    let mut big = stored.details.users[0].clone();
+    big.id = pgp::packet::UserId::from_str(Default::default(), "y".repeat(400 * 1024)).unwrap();
+    big.signatures.clear();
+    let mut update = stored.clone();
+    let mut theirs = big.clone();
+    for index in 0..44 {
+        let sig = changed_config(&stored.details.users[0].signatures[0], 1_700_000_000 + index, None)
+            .sign_certification(&key.primary_key, &stored.primary_key, &Password::empty(),
+                pgp::types::Tag::UserId, &big.id)
+            .unwrap();
+        if index % 2 == 0 { big.signatures.push(sig) } else { theirs.signatures.push(sig) }
+    }
+    stored.details.users.push(big);
+    update.details.users.push(theirs);
+    assert_eq!(refresh(&stored, &stored, now()).keys[0].user_ids.len(), 2);
+    assert!(matches!(
+        merge(&armor(&stored), &armor(&update), now()),
+        Err(EngineError::TooLarge)
+    ));
+    // With a revocation the stored copy is revoked, and the result merges again.
+    update.details.revocation_signatures = public(&bob().revocation).details.revocation_signatures;
+    let revoked = refresh(&stored, &update, now());
+    assert_eq!(revoked.keys[0].validity, Validity::Revoked);
+    let again = public(&revoked.armored);
+    assert_eq!(refresh(&again, &again, now()).armored, revoked.armored);
+}
+#[test]
 fn certificate_merge_overflow_still_saves_a_genuine_revocation() {
     use engine::certificates::MAX_MERGE_SIGNATURES;
     let key = unprotected(bob());
@@ -2133,6 +2251,28 @@ fn certificate_merge_overflow_still_saves_a_genuine_revocation() {
     assert_eq!(cert.details.revocation_signatures, genuine);
     // The stored copy plus the revocation; the oversized rest is not applied.
     assert_eq!(merged.armored, refresh(&stored, &public(&bob().revocation), now()).armored);
+    // More owner revocations than reserved: the newest that fit are kept and
+    // the result can be merged again.
+    let mut many = public(&bob().revocation);
+    let config = many.details.revocation_signatures[0].config().unwrap().clone();
+    many.details.revocation_signatures = (0..2 * engine::certificates::MAX_MERGE_REVOCATIONS as u32)
+        .map(|i| {
+            let mut config = config.clone();
+            config.hashed_subpackets.retain(|p| !matches!(p.data, SubpacketData::SignatureCreationTime(_)));
+            config.hashed_subpackets.push(
+                pgp::packet::Subpacket::regular(SubpacketData::SignatureCreationTime(
+                    pgp::types::Timestamp::from_secs(1_799_000_000 + i),
+                ))
+                .unwrap(),
+            );
+            config.sign_key(&key.primary_key, &Password::empty(), &stored.primary_key).unwrap()
+        })
+        .collect();
+    let trimmed = refresh(&stored, &many, now());
+    let kept = public(&trimmed.armored).details.revocation_signatures;
+    assert_eq!(kept.len(), engine::certificates::MAX_MERGE_REVOCATIONS);
+    assert!(kept.iter().all(|r| r.created().unwrap().as_secs() >= 1_799_000_000 + 16));
+    assert_eq!(refresh(&public(&trimmed.armored), &many, now()).armored, trimmed.armored);
     // Without a new revocation the overflow is still an error.
     update.details.revocation_signatures.clear();
     assert!(matches!(

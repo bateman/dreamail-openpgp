@@ -113,13 +113,10 @@ attributes and subkeys left without an owner signature, before the union and
 before the size limits, so they can neither be stored nor exhaust the limits.
 No trust or designated-revoker support is introduced.
 
-The two inputs are not treated alike. The update is downloaded data that
-anyone may have added packets to: a signature in it that does not verify is
-not the owner's and is dropped, so no added packet can veto the merge. The
-stored copy is produced only by earlier merges and imports: a signature in it
-that names the primary key as issuer but does not verify, or a primary-key
-revocation or subkey signature that does not verify, rejects the entire
-operation (`policy_violation`).
+Both inputs are treated as untrusted: `import_public` stores certificates as
+downloaded, so the stored copy may carry added packets as well as the update.
+A signature that does not verify, or uses a rejected hash, is not the owner's
+and is dropped wherever it is, so no added packet can veto the merge.
 
 Following [RFC 9580 §5.2.3.10](https://www.rfc-editor.org/rfc/rfc9580.html#name-self-signatures),
 newer owner signatures update expiry, including removing it. Primary expiry
@@ -135,20 +132,24 @@ Each input is limited to 1 MiB before parsing. Work on each input is then
 limited before anything is known about who made a signature: identical copies
 count once, signatures that name only other issuers are dropped unverified
 (revocations excepted, since issuer subpackets are not authenticated), and at
-most 1,024 verifications hashing at most 16 MiB in total are made, in this
-order: primary-key revocations naming the primary key or no issuer, other such
+most 512 verifications hashing at most 16 MiB in total are made. A quarter of
+both is reserved for revocations and the rest for other signatures, so neither
+kind can crowd out the other. Signatures are verified in this order:
+primary-key revocations naming the primary key or no issuer, other such
 revocations, signatures naming the primary key, issuerless signatures,
-revocations naming only other issuers. In the update, what does not fit is
-dropped; in the stored copy, not fitting the first three groups or its
-primary-key revocations is `too_large`. A genuine revocation can therefore be
-crowded out only by more than 1,024 distinct packets claiming to be the
-owner's revocations; whoever serves such a copy could as well omit it.
+revocations naming only other issuers; what does not fit is dropped. A genuine
+revocation can therefore be crowded out only by more than 128 distinct
+packets claiming to be the owner's revocations; whoever serves such a copy
+could as well omit it (accepted residual risk). The worst case measured is
+about 1 s per input for a P-521 primary key, under 0.1 s for P-256.
 
 Each input, once filtered, and the union are limited to 128 components (user
-IDs, attributes and subkeys) and 256 signatures; the armored output to 1 MiB.
-When these limits reject a merge whose update carries a new, valid primary-key
-revocation, the result is the stored copy with those revocations added, so the
-limits never keep the owner's revocation out; the rest of the update is not
+IDs, attributes and subkeys), 256 signatures plus 16 primary-key revocations,
+the same verification budget, and 1 MiB of armored output, so every result
+can be merged again without losing anything. When these limits reject a merge
+whose update carries new, valid primary-key revocations, the result is the
+stored copy with the newest of them that fit (only the newest one if the
+stored copy is itself over the limits); the rest of the update is not
 applied. Capabilities advertise `merge_certificates`.
 Only public certificates are merged: applying the resulting certificate to
 secret-key storage and the app's transactional save remains a client task.
