@@ -2168,6 +2168,30 @@ fn certificate_merge_verifies_primary_revocations_first() {
     assert_eq!(public(&merged.armored).details.revocation_signatures, genuine);
 }
 #[test]
+fn import_and_merge_agree_on_a_flooded_revocation() {
+    let clean = public(&bob().public_key);
+    let genuine = public(&bob().revocation).details.revocation_signatures;
+    let budget = engine::certificates::MAX_MERGE_VERIFICATIONS / 4;
+    for (fakes, expected) in [(budget - 1, Validity::Revoked), (budget + 72, Validity::Valid)] {
+        // Issuerless fake revocations listed before the genuine one. Past the
+        // revocation budget the genuine one is crowded out (the accepted
+        // residual risk), but the same way at import and in every merge, so a
+        // key never turns valid again after being shown revoked.
+        let mut flooded = clean.clone();
+        flooded.details.revocation_signatures = [
+            garbage(&clean, fakes, SignatureType::KeyRevocation, false),
+            genuine.clone(),
+        ]
+        .concat();
+        let imported = engine::import_public(&armor(&flooded), now()).unwrap();
+        assert_eq!(imported.keys[0].validity, expected, "{fakes} fakes");
+        let stored = public(&imported.armored);
+        for update in [&clean, &flooded, &stored] {
+            assert_eq!(refresh(&stored, update, now()).keys[0].validity, expected);
+        }
+    }
+}
+#[test]
 fn certificate_merge_ignores_a_poisoned_stored_copy() {
     // `import_public` keeps certificates as downloaded: foreign revocations
     // and issuerless noise in the stored copy must not block the owner's

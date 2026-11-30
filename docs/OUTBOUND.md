@@ -113,10 +113,13 @@ attributes and subkeys left without an owner signature, before the union and
 before the size limits, so they can neither be stored nor exhaust the limits.
 No trust or designated-revoker support is introduced.
 
-Both inputs are treated as untrusted: `import_public` stores certificates as
-downloaded, so the stored copy may carry added packets as well as the update.
-A signature that does not verify, or uses a rejected hash, is not the owner's
-and is dropped wherever it is, so no added packet can veto the merge.
+Both inputs are treated as untrusted: a stored copy saved by an older release
+may carry added packets as well as the update. A signature that does not
+verify, or uses a rejected hash, is not the owner's and is dropped wherever it
+is, so no added packet can veto the merge. `dm_pgp_import_public` applies the
+same filter, work budget and limits to every certificate it keeps (one over
+the limits is not imported; `too_large` if none is left), so an import and any
+later merge always agree, including on revocation.
 
 Following [RFC 9580 §5.2.3.10](https://www.rfc-editor.org/rfc/rfc9580.html#name-self-signatures),
 newer owner signatures update expiry, including removing it. Primary expiry
@@ -128,7 +131,7 @@ expiry conflicts use the earliest finite expiry. Subkeys use their newest bindin
 Future-dated renewals are retained but are not yet effective. Expired/revoked
 certificates can be refreshed; their current status is returned in `keys`.
 
-Each input is limited to 1 MiB before parsing. Work on each input is then
+Each input over 1 MiB is `too_large` before parsing or any filter. Work on each input is then
 limited before anything is known about who made a signature: identical copies
 count once, signatures that name only other issuers are dropped unverified
 (revocations excepted, since issuer subpackets are not authenticated), and at
@@ -139,8 +142,10 @@ primary-key revocations naming the primary key or no issuer, other such
 revocations, signatures naming the primary key, issuerless signatures,
 revocations naming only other issuers; what does not fit is dropped. A genuine
 revocation can therefore be crowded out only by more than 128 distinct
-packets claiming to be the owner's revocations; whoever serves such a copy
-could as well omit it (accepted residual risk). The worst case measured is
+packets claiming to be the owner's revocations, in an update or in a copy
+being imported; whoever serves such a copy could as well omit it (accepted
+residual risk). The key is then valid at import and stays so in every merge;
+it never turns valid again after being shown revoked. The worst case measured is
 about 1 s per input for a P-521 primary key, under 0.1 s for P-256.
 
 Each input, once filtered, and the union are limited to 128 components (user

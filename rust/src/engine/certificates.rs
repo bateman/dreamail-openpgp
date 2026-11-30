@@ -133,8 +133,8 @@ fn steps(at: Place, sig: &Signature) -> usize {
 /// owner's revocations; whoever serves such a copy could as well omit it.
 ///
 /// Whatever does not verify or does not fit the budget is dropped, in the
-/// update and in the stored copy alike: `import_public` stores certificates
-/// as downloaded, so neither can veto a merge.
+/// update and in the stored copy alike, so neither can veto a merge. Every
+/// input over 1 MiB is `TooLarge` before any of this.
 fn authenticate(cert: &mut SignedPublicKey) -> Result<(), EngineError> {
     let primary_len = encoded(&cert.primary_key)?.len();
     let places = places(cert)?;
@@ -225,6 +225,14 @@ fn authenticate(cert: &mut SignedPublicKey) -> Result<(), EngineError> {
     cert.details.user_attributes.retain(|a| !a.signatures.is_empty());
     cert.public_subkeys.retain(|s| !s.signatures.is_empty());
     Ok(())
+}
+/// What `import_public` keeps of a certificate: the same filter and bounds a
+/// merge applies, so an import and a later merge always agree (a revocation
+/// seen at import is never crowded out afterwards).
+pub(crate) fn filtered(mut cert: SignedPublicKey) -> Result<SignedPublicKey, EngineError> {
+    authenticate(&mut cert)?;
+    bounded(&cert)?;
+    Ok(cert)
 }
 fn parse(data: &[u8]) -> Result<SignedPublicKey, EngineError> {
     if data.len() > outbound::MAX_KEY_INPUT {
