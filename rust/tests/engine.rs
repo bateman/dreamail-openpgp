@@ -1550,10 +1550,13 @@ fn certificate_merge_renews_v4_expiry_and_drops_third_party_certifications() {
     assert_eq!(merged.keys[0].user_ids.len(), 2);
     let (public, secret) = engine::read_keys(&merged.armored).unwrap();
     assert!(secret.is_empty());
-    assert_eq!(public[0].details.users.iter().map(|u| u.signatures.len()).sum::<usize>(), 3);
-    assert!(public[0].details.users.iter().flat_map(|u| &u.signatures)
-        .all(|s| s.verify_certification(&public[0].primary_key, Tag::UserId, &public[0].details.users[0].id).is_ok()
-            || s.verify_certification(&public[0].primary_key, Tag::UserId, &public[0].details.users[1].id).is_ok()));
+    // Two self-signatures on the first user ID, one on the second; Bob's is gone.
+    let users = &public[0].details.users;
+    assert_eq!(users.iter().map(|u| u.signatures.len()).collect::<Vec<_>>().iter().sum::<usize>(), 3);
+    for user in users {
+        assert!(user.signatures.iter().all(|s| s
+            .verify_certification(&public[0].primary_key, Tag::UserId, &user.id).is_ok()));
+    }
     let signed = detached(&alice, "", b"payload");
     assert!(good_signer(&engine::verify_detached(b"payload", &signed, &merged.armored, later(2)).unwrap()));
 }
